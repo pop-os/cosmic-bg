@@ -5,13 +5,17 @@ use crate::{CosmicBg, CosmicBgLayer};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cosmic_bg_config::state::State;
 use cosmic_bg_config::{Color, Entry, SamplingMethod, ScalingMode, Source};
 use cosmic_config::CosmicConfigEntry;
-use image::{DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits};
+use image::{
+    DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, ImageResult, Limits,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rand::rng;
 use rand::seq::SliceRandom;
@@ -24,6 +28,8 @@ use walkdir::WalkDir;
 // TODO filter images by whether they seem to match dark / light mode
 // Alternatively only load from light / dark subdirectories given a directory source when this is active
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug)]
 pub struct Wallpaper {
     pub entry: Entry,
@@ -34,7 +40,10 @@ pub struct Wallpaper {
     current_source: Option<Source>,
     // Cache of source image, if `current_source` is a `Source::Path`
     current_image: Option<image::DynamicImage>,
+    loading_image: Option<PathBuf>,
     timer_token: Option<RegistrationToken>,
+    watcher: Option<RecommendedWatcher>,
+    id: u64,
 }
 
 impl Drop for Wallpaper {
@@ -57,15 +66,16 @@ impl Wallpaper {
             layers: Vec::new(),
             current_source: None,
             current_image: None,
+            loading_image: None,
             image_queue: VecDeque::default(),
             timer_token: None,
+            watcher: None,
             loop_handle,
             queue_handle,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         };
 
-        wallpaper.load_images();
-        wallpaper.register_timer();
-        wallpaper.watch_source(source_tx);
+        wallpaper.load_images(source_tx);
         wallpaper
     }
 
@@ -95,6 +105,19 @@ impl Wallpaper {
         let start = Instant::now();
         let mut cur_resized_img: Option<DynamicImage> = None;
 
+        let Some(source) = &self.current_source else {
+            return;
+        };
+
+        if let Source::Path(path) = source
+            && self.current_image.is_none()
+        {
+            if self.layers.iter().any(|layer| layer.needs_redraw) {
+                self.load_image(path.clone());
+            }
+            return;
+        }
+
         for layer in self.layers.iter_mut().filter(|layer| layer.needs_redraw) {
             let Some(pool) = layer.pool.as_mut() else {
                 continue;
@@ -115,33 +138,11 @@ impl Wallpaper {
                 .as_ref()
                 .is_none_or(|img| img.width() != width || img.height() != height)
             {
-                let Some(source) = self.current_source.as_ref() else {
-                    tracing::info!("No source for wallpaper");
-                    continue;
-                };
-
                 cur_resized_img = match source {
-                    Source::Path(path) => {
-                        if self.current_image.is_none() {
-                            self.current_image = match ImageReader::open(path)
-                                .ok()
-                                .and_then(|f| f.with_guessed_format().ok())
-                            {
-                                Some(f) => match decode(f) {
-                                    Ok(img) => Some(img),
-                                    Err(why) => {
-                                        tracing::warn!(
-                                            ?why,
-                                            "Failed to decode image: {}",
-                                            path.display()
-                                        );
-                                        continue;
-                                    }
-                                },
-                                None => continue,
-                            };
-                        }
-                        let img = self.current_image.as_ref().unwrap();
+                    Source::Path(_) => {
+                        let Some(img) = self.current_image.as_ref() else {
+                            continue;
+                        };
 
                         match self.entry.scaling_mode {
                             ScalingMode::Fit(color) => {
@@ -202,118 +203,119 @@ impl Wallpaper {
         }
     }
 
-    pub fn load_images(&mut self) {
-        let mut image_queue = VecDeque::new();
-        let xdg_data_dirs: Vec<String> = match std::env::var("XDG_DATA_DIRS") {
-            Ok(raw_xdg_data_dirs) => raw_xdg_data_dirs
-                .split(':')
-                .map(|s| format!("{}/backgrounds/", s))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-
+    pub fn load_images(
+        &mut self,
+        source_tx: calloop::channel::SyncSender<(String, notify::Event)>,
+    ) {
         match self.entry.source {
             Source::Path(ref source) => {
-                tracing::debug!(?source, "loading images");
+                let source = source.clone();
+                let output = self.entry.output.clone();
+                let sampling_method = self.entry.sampling_method;
+                let id = self.id;
+                let (tx, rx) = calloop::channel::channel();
 
-                if let Ok(source) = source.canonicalize() {
-                    if source.is_dir() {
-                        if xdg_data_dirs
-                            .iter()
-                            .any(|xdg_data_dir| source.starts_with(xdg_data_dir))
-                        {
-                            // Store paths of wallpapers to be used for the slideshow.
-                            for img_path in WalkDir::new(source)
-                                .follow_links(true)
-                                .into_iter()
-                                .filter_map(Result::ok)
-                                .filter(|p| p.path().is_file())
+                if let Err(why) =
+                    self.loop_handle
+                        .insert_source(rx, move |event, _, state: &mut CosmicBg| {
+                            if let calloop::channel::Event::Msg((image_queue, watcher)) = event
+                                && let Some(wallpaper) =
+                                    state.wallpapers.iter_mut().find(|w| w.id == id)
                             {
-                                image_queue.push_front(img_path.path().into());
+                                wallpaper.images_loaded(image_queue, watcher);
                             }
-                        } else {
-                            // Recursively find images in custom directory
-                            for img_path in WalkDir::new(source)
-                                .follow_links(true)
-                                .into_iter()
-                                .filter_map(Result::ok)
-                                .filter(|p| p.path().is_file())
-                            {
-                                image_queue.push_front(img_path.path().into());
-                            }
-                        }
-                    } else if source.is_file() {
-                        image_queue.push_front(source);
-                    }
+                        })
+                {
+                    error!("failed to load wallpaper images: {}", why.error);
+                    return;
                 }
 
-                if image_queue.len() > 1 {
-                    let image_slice = image_queue.make_contiguous();
-                    match self.entry.sampling_method {
-                        SamplingMethod::Alphanumeric => {
-                            image_slice
-                                .sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
-                        }
-                        SamplingMethod::Random => image_slice.shuffle(&mut rng()),
-                    };
-
-                    // If a wallpaper from this slideshow was previously set, resume with that wallpaper.
-                    if let Some(Source::Path(last_path)) = current_image(&self.entry.output)
-                        && image_queue.contains(&last_path)
-                    {
-                        while let Some(path) = image_queue.pop_front() {
-                            if path == last_path {
-                                image_queue.push_front(path);
-                                break;
-                            }
-
-                            image_queue.push_back(path);
-                        }
-                    }
-                }
-
-                if let Some(current_image_path) = image_queue.pop_front() {
-                    self.current_source = Some(Source::Path(current_image_path.clone()));
-                    image_queue.push_back(current_image_path);
-                }
+                thread::spawn(move || {
+                    let watcher = watch_source(&source, output.clone(), source_tx);
+                    let _ = tx.send((scan(&source, &output, sampling_method), watcher));
+                });
             }
 
             Source::Color(ref c) => {
                 self.current_source = Some(Source::Color(c.clone()));
+                if let Err(err) = self.save_state() {
+                    error!("{err}");
+                }
             }
         };
+    }
+
+    fn images_loaded(
+        &mut self,
+        mut image_queue: VecDeque<PathBuf>,
+        watcher: Option<RecommendedWatcher>,
+    ) {
+        if let Some(current_image_path) = image_queue.pop_front() {
+            self.current_source = Some(Source::Path(current_image_path.clone()));
+            image_queue.push_back(current_image_path);
+        } else {
+            tracing::info!("No source for wallpaper");
+        }
+
+        for path in self.image_queue.drain(..).rev() {
+            if !image_queue.contains(&path) {
+                image_queue.push_front(path);
+            }
+        }
+
         if let Err(err) = self.save_state() {
             error!("{err}");
         }
         self.image_queue = image_queue;
+        self.watcher = watcher;
+        self.register_timer();
+        self.draw();
     }
 
-    fn watch_source(&self, tx: calloop::channel::SyncSender<(String, notify::Event)>) {
-        let Source::Path(ref source) = self.entry.source else {
+    fn load_image(&mut self, path: PathBuf) {
+        if self.loading_image.as_ref() == Some(&path) {
             return;
-        };
+        }
 
-        let output = self.entry.output.clone();
-        let mut watcher = match RecommendedWatcher::new(
-            move |res| {
-                if let Ok(e) = res {
-                    let _ = tx.send((output.clone(), e));
-                }
-            },
-            notify::Config::default(),
-        ) {
-            Ok(w) => w,
-            Err(_) => return,
-        };
+        let id = self.id;
+        let (tx, rx) = calloop::channel::channel();
 
-        tracing::debug!(output = self.entry.output, "watching source");
+        if let Err(why) =
+            self.loop_handle
+                .insert_source(rx, move |event, _, state: &mut CosmicBg| {
+                    if let calloop::channel::Event::Msg((path, image)) = event
+                        && let Some(wallpaper) = state.wallpapers.iter_mut().find(|w| w.id == id)
+                    {
+                        wallpaper.image_loaded(path, image);
+                    }
+                })
+        {
+            error!("failed to load wallpaper image: {}", why.error);
+            return;
+        }
 
-        if let Ok(m) = fs::metadata(source) {
-            if m.is_dir() {
-                let _ = watcher.watch(source, RecursiveMode::Recursive);
-            } else if m.is_file() {
-                let _ = watcher.watch(source, RecursiveMode::NonRecursive);
+        self.loading_image = Some(path.clone());
+        thread::spawn(move || {
+            let image = ImageReader::open(&path)
+                .and_then(ImageReader::with_guessed_format)
+                .map_err(ImageError::IoError)
+                .and_then(decode);
+            let _ = tx.send((path, image));
+        });
+    }
+
+    fn image_loaded(&mut self, path: PathBuf, image: ImageResult<DynamicImage>) {
+        if self.loading_image.as_ref() != Some(&path) {
+            return;
+        }
+        self.loading_image = None;
+
+        match image {
+            Ok(image) => {
+                self.current_image = Some(image);
+                self.draw();
             }
+            Err(why) => tracing::warn!(?why, "Failed to decode image: {}", path.display()),
         }
     }
 
@@ -362,6 +364,111 @@ impl Wallpaper {
     fn clear_image(&mut self) {
         self.current_image = None;
     }
+}
+
+fn scan(source: &Path, output: &str, sampling_method: SamplingMethod) -> VecDeque<PathBuf> {
+    let mut image_queue = VecDeque::new();
+    let xdg_data_dirs: Vec<String> = match std::env::var("XDG_DATA_DIRS") {
+        Ok(raw_xdg_data_dirs) => raw_xdg_data_dirs
+            .split(':')
+            .map(|s| format!("{}/backgrounds/", s))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    tracing::debug!(?source, "loading images");
+
+    if let Ok(source) = source.canonicalize() {
+        if source.is_dir() {
+            if xdg_data_dirs
+                .iter()
+                .any(|xdg_data_dir| source.starts_with(xdg_data_dir))
+            {
+                // Store paths of wallpapers to be used for the slideshow.
+                for img_path in WalkDir::new(source)
+                    .follow_links(true)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|p| p.path().is_file() && is_image(p.path()))
+                {
+                    image_queue.push_front(img_path.path().into());
+                }
+            } else {
+                // Recursively find images in custom directory
+                for img_path in WalkDir::new(source)
+                    .follow_links(true)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|p| p.path().is_file() && is_image(p.path()))
+                {
+                    image_queue.push_front(img_path.path().into());
+                }
+            }
+        } else if source.is_file() {
+            image_queue.push_front(source);
+        }
+    }
+
+    if image_queue.len() > 1 {
+        let image_slice = image_queue.make_contiguous();
+        match sampling_method {
+            SamplingMethod::Alphanumeric => {
+                image_slice.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+            }
+            SamplingMethod::Random => image_slice.shuffle(&mut rng()),
+        };
+
+        // If a wallpaper from this slideshow was previously set, resume with that wallpaper.
+        if let Some(Source::Path(last_path)) = current_image(output)
+            && image_queue.contains(&last_path)
+        {
+            while let Some(path) = image_queue.pop_front() {
+                if path == last_path {
+                    image_queue.push_front(path);
+                    break;
+                }
+
+                image_queue.push_back(path);
+            }
+        }
+    }
+
+    image_queue
+}
+
+fn watch_source(
+    source: &Path,
+    output: String,
+    tx: calloop::channel::SyncSender<(String, notify::Event)>,
+) -> Option<RecommendedWatcher> {
+    tracing::debug!(output, "watching source");
+
+    let mut watcher = RecommendedWatcher::new(
+        move |res| {
+            if let Ok(e) = res {
+                let _ = tx.send((output.clone(), e));
+            }
+        },
+        notify::Config::default(),
+    )
+    .ok()?;
+
+    if let Ok(m) = fs::metadata(source) {
+        if m.is_dir() {
+            let _ = watcher.watch(source, RecursiveMode::Recursive);
+        } else if m.is_file() {
+            let _ = watcher.watch(source, RecursiveMode::NonRecursive);
+        }
+    }
+
+    Some(watcher)
+}
+
+pub fn is_image(path: &Path) -> bool {
+    ImageFormat::from_path(path).is_ok_and(|format| format.reading_enabled())
+        || path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jxl"))
 }
 
 fn decode(mut reader: ImageReader<BufReader<fs::File>>) -> ImageResult<DynamicImage> {
