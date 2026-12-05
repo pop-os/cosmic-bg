@@ -5,13 +5,13 @@ use crate::{CosmicBg, CosmicBgLayer};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cosmic_bg_config::state::State;
 use cosmic_bg_config::{Color, Entry, SamplingMethod, ScalingMode, Source};
 use cosmic_config::CosmicConfigEntry;
-use image::{DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rand::rng;
 use rand::seq::SliceRandom;
@@ -35,6 +35,7 @@ pub struct Wallpaper {
     // Cache of source image, if `current_source` is a `Source::Path`
     current_image: Option<image::DynamicImage>,
     timer_token: Option<RegistrationToken>,
+    watcher: Option<RecommendedWatcher>,
 }
 
 impl Drop for Wallpaper {
@@ -59,6 +60,7 @@ impl Wallpaper {
             current_image: None,
             image_queue: VecDeque::default(),
             timer_token: None,
+            watcher: None,
             loop_handle,
             queue_handle,
         };
@@ -227,7 +229,7 @@ impl Wallpaper {
                                 .follow_links(true)
                                 .into_iter()
                                 .filter_map(Result::ok)
-                                .filter(|p| p.path().is_file())
+                                .filter(|p| p.path().is_file() && is_image(p.path()))
                             {
                                 image_queue.push_front(img_path.path().into());
                             }
@@ -237,7 +239,7 @@ impl Wallpaper {
                                 .follow_links(true)
                                 .into_iter()
                                 .filter_map(Result::ok)
-                                .filter(|p| p.path().is_file())
+                                .filter(|p| p.path().is_file() && is_image(p.path()))
                             {
                                 image_queue.push_front(img_path.path().into());
                             }
@@ -288,7 +290,7 @@ impl Wallpaper {
         self.image_queue = image_queue;
     }
 
-    fn watch_source(&self, tx: calloop::channel::SyncSender<(String, notify::Event)>) {
+    fn watch_source(&mut self, tx: calloop::channel::SyncSender<(String, notify::Event)>) {
         let Source::Path(ref source) = self.entry.source else {
             return;
         };
@@ -315,6 +317,8 @@ impl Wallpaper {
                 let _ = watcher.watch(source, RecursiveMode::NonRecursive);
             }
         }
+
+        self.watcher = Some(watcher);
     }
 
     fn register_timer(&mut self) {
@@ -362,6 +366,13 @@ impl Wallpaper {
     fn clear_image(&mut self) {
         self.current_image = None;
     }
+}
+
+pub fn is_image(path: &Path) -> bool {
+    ImageFormat::from_path(path).is_ok_and(|format| format.reading_enabled())
+        || path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jxl"))
 }
 
 fn decode(mut reader: ImageReader<BufReader<fs::File>>) -> ImageResult<DynamicImage> {
