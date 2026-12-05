@@ -418,6 +418,21 @@ impl CosmicBg {
             );
         }
 
+        for background in &backgrounds {
+            if !self
+                .wallpapers
+                .iter()
+                .any(|wallpaper| wallpaper.entry.output == background.output)
+            {
+                self.wallpapers.push(Wallpaper::new(
+                    background.clone(),
+                    self.qh.clone(),
+                    self.loop_handle.clone(),
+                    self.source_tx.clone(),
+                ));
+            }
+        }
+
         all_wallpaper.draw();
         _ = all_wallpaper.save_state();
         self.wallpapers.push(all_wallpaper);
