@@ -42,3 +42,9 @@ opt-level = 3
 
 [dev-dependencies]
 tempfile = "3"
+
+# Upstream "Stop ignoring non-IO errors" (c52f3fe) is not in a release yet (0.4.1). Without it a Wayland
+# protocol error leaves cosmic-bg spinning and logging the error forever instead of exiting.
+# Drop this patch once calloop-wayland-source > 0.4.1 is released.
+[patch.crates-io]
+calloop-wayland-source = { git = "https://github.com/Smithay/calloop-wayland-source", rev = "cab6786" }
