@@ -338,6 +338,12 @@ impl Wallpaper {
                             return TimeoutAction::Drop; // Drop if no item found for this timer
                         };
 
+                        // A single image has nothing to rotate to; fading it
+                        // over itself every period only costs a frame's memory.
+                        if state.wallpapers[index].image_queue.len() <= 1 {
+                            return TimeoutAction::ToDuration(Duration::from_secs(rotation_freq));
+                        }
+
                         if let Some(next) = state.wallpapers[index].image_queue.pop_front() {
                             let wallpaper = &mut state.wallpapers[index];
                             wallpaper.current_source = Some(Source::Path(next.clone()));
