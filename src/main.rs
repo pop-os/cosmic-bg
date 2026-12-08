@@ -46,6 +46,7 @@ use sctk::reexports::calloop;
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::globals::registry_queue_init;
 use sctk::reexports::client::protocol::wl_output::{self, WlOutput};
+use sctk::reexports::client::protocol::wl_shm;
 use sctk::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use sctk::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use sctk::reexports::client::protocol::wl_surface;
@@ -57,6 +58,7 @@ use sctk::reexports::protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
 use sctk::reexports::protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use sctk::registry::SimpleGlobal;
 use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::shell::WaylandSurface;
 use sctk::shell::wlr_layer::{
@@ -82,6 +84,8 @@ pub struct CosmicBgLayer {
     wl_output: WlOutput,
     output_info: OutputInfo,
     pool: Option<SlotPool>,
+    /// The wl_shm global, so a draw can replace an overgrown pool.
+    shm: SimpleGlobal<wl_shm::WlShm, 1>,
     needs_redraw: bool,
     size: Option<(u32, u32)>,
     fractional_scale: Option<u32>,
@@ -479,6 +483,7 @@ impl CosmicBg {
             wl_output: parent.wl_output.clone(),
             output_info: parent.output_info.clone(),
             pool: SlotPool::new(width as usize * height as usize * 4, &self.shm_state).ok(),
+            shm: SimpleGlobal::from_bound(self.shm_state.wl_shm().clone()),
             needs_redraw: true,
             size: Some((width, height)),
             fractional_scale: Some(scale),
@@ -573,6 +578,7 @@ impl CosmicBg {
             fractional_scale,
             needs_redraw: false,
             pool: None,
+            shm: SimpleGlobal::from_bound(self.shm_state.wl_shm().clone()),
         }
     }
 }
