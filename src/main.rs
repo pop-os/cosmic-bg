@@ -490,6 +490,25 @@ impl CosmicBg {
         let Some(wallpaper) = self.wallpapers.get(index) else {
             return;
         };
+        // A fade only finishes on a frame callback, and none arrive while the
+        // screens are off, so every rotation would stack another full-frame
+        // subsurface. If an earlier fade is still pending, drop it and redraw
+        // the layer underneath in place instead of starting a new fade.
+        if wallpaper.layers.iter().any(|layer| !layer.is_layer()) {
+            let Some(wallpaper) = self.wallpapers.get_mut(index) else {
+                return;
+            };
+            wallpaper.layers.retain(CosmicBgLayer::is_layer);
+            for layer in &mut wallpaper.layers {
+                layer.needs_redraw = true;
+            }
+            wallpaper.draw();
+
+            #[cfg(target_env = "gnu")]
+            malloc::trim();
+            return;
+        }
+
         let duration = Duration::from_millis(wallpaper.entry.transition_duration);
         let fading = wallpaper
             .layers
