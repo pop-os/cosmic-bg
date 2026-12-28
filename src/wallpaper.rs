@@ -320,8 +320,8 @@ impl Wallpaper {
     fn register_timer(&mut self) {
         let rotation_freq = self.entry.rotation_frequency;
         let cosmic_bg_clone = self.entry.output.clone();
-        // set timer for rotation
-        if rotation_freq > 0 {
+        // set timer for rotation if appropriate
+        if rotation_freq > 0 && self.image_queue.len() > 1 {
             self.timer_token = self
                 .loop_handle
                 .insert_source(
