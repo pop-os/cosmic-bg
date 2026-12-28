@@ -14,6 +14,9 @@ pub const VERSION: u64 = 1;
 pub const BACKGROUNDS: &str = "backgrounds";
 pub const DEFAULT_BACKGROUND: &str = "all";
 pub const SAME_ON_ALL: &str = "same-on-all";
+pub const CLOCK: &str = "clock";
+pub const CLOCK_SIZE: &str = "clock-size";
+pub const CLOCK_COLOR: &str = "clock-color";
 
 pub const MODE_NAME: &str = "com.system76.CosmicTheme.Mode";
 pub const MODE_VERSION: u64 = 1;
@@ -97,6 +100,43 @@ pub fn context_for(mode: Mode) -> Result<Context, cosmic_config::Error> {
 /// Fails if cosmic-config paths are missing or cannot be created.
 pub fn shared() -> Result<CosmicConfig, cosmic_config::Error> {
     CosmicConfig::new(NAME, VERSION)
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ClockSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clock {
+    pub enabled: bool,
+    pub size: ClockSize,
+    pub color: [f32; 3],
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            size: ClockSize::default(),
+            color: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+impl Clock {
+    #[must_use]
+    pub fn load(shared: &CosmicConfig) -> Self {
+        let default = Self::default();
+        Self {
+            enabled: shared.get(CLOCK).unwrap_or(default.enabled),
+            size: shared.get(CLOCK_SIZE).unwrap_or(default.size),
+            color: shared.get(CLOCK_COLOR).unwrap_or(default.color),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

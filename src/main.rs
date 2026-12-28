@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod clock;
 mod colored;
 mod draw;
 mod fade;
@@ -33,19 +34,22 @@ mod malloc {
     }
 }
 
-use cosmic_bg_config::Config;
+use clock::ClockLayer;
 use cosmic_bg_config::state::State;
-use cosmic_config::CosmicConfigEntry;
+use cosmic_bg_config::{Clock, Config};
 use cosmic_config::calloop::ConfigWatchSource;
+use cosmic_config::{ConfigGet, CosmicConfigEntry};
 use cosmic_protocols::session_lock_layer::v1::client::cosmic_session_lock_layer_manager_v1;
 use eyre::Context;
 use fade::{Fade, multiplier, slerp};
-use sctk::compositor::{CompositorHandler, CompositorState};
+use sctk::compositor::{CompositorHandler, CompositorState, Region};
 use sctk::output::{OutputHandler, OutputInfo, OutputState};
 use sctk::reexports::calloop;
+use sctk::reexports::calloop::timer::{TimeoutAction, Timer};
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::globals::registry_queue_init;
 use sctk::reexports::client::protocol::wl_output::{self, WlOutput};
+use sctk::reexports::client::protocol::wl_shm;
 use sctk::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use sctk::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use sctk::reexports::client::protocol::wl_surface;
@@ -179,9 +183,11 @@ fn main() -> color_eyre::Result<()> {
         })
         .collect::<Vec<_>>();
 
-    if let Ok(shared) = cosmic_bg_config::shared() {
+    let shared = cosmic_bg_config::shared();
+
+    if let Ok(shared) = &shared {
         for (mode, context) in &contexts {
-            match context.seed_from(&shared) {
+            match context.seed_from(shared) {
                 Ok(true) => tracing::debug!(?mode, "seeded backgrounds from the shared config"),
                 Ok(false) => {}
                 Err(why) => tracing::error!(?why, ?mode, "failed to seed background config"),
@@ -230,6 +236,46 @@ fn main() -> color_eyre::Result<()> {
             }
         }
     }
+
+    let clock = shared.as_ref().map(Clock::load).unwrap_or_default();
+
+    if let Ok(shared) = &shared {
+        match ConfigWatchSource::new(shared) {
+            Ok(source) => {
+                event_loop
+                    .handle()
+                    .insert_source(source, |(config, _keys), (), state| {
+                        state.set_clock(Clock::load(&config));
+                    })
+                    .expect("failed to insert clock watching source into event loop");
+            }
+            Err(why) => tracing::error!(?why, "failed to watch clock config"),
+        }
+    }
+
+    let military_time =
+        match cosmic_config::Config::new(clock::TIME_APPLET, clock::TIME_APPLET_VERSION) {
+            Ok(time_config) => {
+                match ConfigWatchSource::new(&time_config) {
+                    Ok(source) => {
+                        event_loop
+                            .handle()
+                            .insert_source(source, |(config, _keys), (), state| {
+                                state.set_military_time(
+                                    config.get(clock::MILITARY_TIME).unwrap_or_default(),
+                                );
+                            })
+                            .expect("failed to insert time watching source into event loop");
+                    }
+                    Err(why) => tracing::error!(?why, "failed to watch time applet config"),
+                }
+                time_config.get(clock::MILITARY_TIME).unwrap_or_default()
+            }
+            Err(why) => {
+                tracing::error!(?why, "failed to read time applet config");
+                false
+            }
+        };
 
     let source_tx = img_source::img_source(&event_loop.handle());
 
@@ -280,6 +326,11 @@ fn main() -> color_eyre::Result<()> {
         contexts,
         config,
         active_outputs: Vec::new(),
+        clock,
+        clocks: Vec::new(),
+        clock_renderer: None,
+        clock_timer: None,
+        military_time,
     };
 
     loop {
@@ -315,9 +366,175 @@ pub struct CosmicBg {
     contexts: Vec<(cosmic_bg_config::Mode, cosmic_bg_config::Context)>,
     config: Config,
     active_outputs: Vec<WlOutput>,
+    clock: Clock,
+    clocks: Vec<ClockLayer>,
+    clock_renderer: Option<clock::Renderer>,
+    clock_timer: Option<calloop::RegistrationToken>,
+    military_time: bool,
 }
 
 impl CosmicBg {
+    fn set_clock(&mut self, clock: Clock) {
+        if clock == self.clock {
+            return;
+        }
+
+        self.clock = clock;
+        self.update_clocks();
+    }
+
+    fn set_military_time(&mut self, military_time: bool) {
+        if military_time == self.military_time {
+            return;
+        }
+
+        self.military_time = military_time;
+        self.draw_clocks();
+    }
+
+    fn update_clocks(&mut self) {
+        if !self.clock.enabled {
+            self.clocks.clear();
+            self.clock_renderer = None;
+            if let Some(token) = self.clock_timer.take() {
+                self.loop_handle.remove(token);
+            }
+            return;
+        }
+
+        let active_outputs = self.active_outputs.clone();
+        self.clocks
+            .retain(|clock| active_outputs.contains(&clock.wl_output));
+        for output in active_outputs {
+            if !self.clocks.iter().any(|clock| clock.wl_output == output)
+                && let Some(clock) = self.new_clock(output)
+            {
+                self.clocks.push(clock);
+            }
+        }
+
+        if self.clock_timer.is_none() {
+            let timer = Timer::from_duration(clock::until_next_minute());
+            match self.loop_handle.insert_source(timer, |_, (), state| {
+                state.draw_clocks();
+                TimeoutAction::ToDuration(clock::until_next_minute())
+            }) {
+                Ok(token) => self.clock_timer = Some(token),
+                Err(why) => tracing::error!(?why, "failed to start the clock timer"),
+            }
+        }
+
+        self.draw_clocks();
+    }
+
+    fn new_clock(&self, output: WlOutput) -> Option<ClockLayer> {
+        let output_info = self.output_state.info(&output)?;
+        let surface = self.compositor_state.create_surface(&self.qh);
+        let layer = self.layer_state.create_layer_surface(
+            &self.qh,
+            surface.clone(),
+            Layer::Bottom,
+            "clock".into(),
+            Some(&output),
+        );
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+
+        if let Ok(region) = Region::new(&self.compositor_state) {
+            surface.set_input_region(Some(region.wl_region()));
+        }
+
+        let viewport = self.viewporter.get_viewport(&surface, &self.qh, ());
+        if let Some(manager) = self.fractional_scale_manager.as_ref() {
+            manager.get_fractional_scale(&surface, &self.qh, surface.downgrade());
+        }
+
+        Some(ClockLayer {
+            layer,
+            viewport,
+            wl_output: output,
+            pool: None,
+            size: None,
+            requested: None,
+            fractional_scale: output_info.scale_factor.unsigned_abs() * 120,
+        })
+    }
+
+    fn draw_clocks(&mut self) {
+        for index in 0..self.clocks.len() {
+            self.draw_clock(index);
+        }
+    }
+
+    fn draw_clock(&mut self, index: usize) {
+        let Some(clock) = self.clocks.get_mut(index) else {
+            return;
+        };
+        let output = self
+            .output_state
+            .info(&clock.wl_output)
+            .and_then(|info| info.logical_size)
+            .map_or((1920, 1080), |(width, height)| {
+                (width.unsigned_abs(), height.unsigned_abs())
+            });
+        let renderer = self.clock_renderer.get_or_insert_with(clock::Renderer::new);
+        let Some(frame) = renderer.render(
+            self.clock.size,
+            self.clock.color,
+            self.military_time,
+            output,
+            clock.fractional_scale,
+        ) else {
+            return;
+        };
+
+        if clock.size != Some(frame.size) {
+            if clock.requested != Some(frame.size) {
+                clock.requested = Some(frame.size);
+                clock.layer.set_size(frame.size.0, frame.size.1);
+                clock.layer.commit();
+            }
+            return;
+        }
+
+        if clock.pool.is_none() {
+            match SlotPool::new(frame.pixels.len(), &self.shm_state) {
+                Ok(pool) => clock.pool = Some(pool),
+                Err(why) => {
+                    tracing::error!(?why, "failed to create clock pool");
+                    return;
+                }
+            }
+        }
+        let Some(pool) = clock.pool.as_mut() else {
+            return;
+        };
+
+        let (width, height) = frame.buffer_size;
+        let (buffer, canvas) = match pool.create_buffer(
+            width.cast_signed(),
+            height.cast_signed(),
+            width.cast_signed() * 4,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(created) => created,
+            Err(why) => {
+                tracing::error!(?why, "failed to create clock buffer");
+                return;
+            }
+        };
+        canvas[..frame.pixels.len()].copy_from_slice(&frame.pixels);
+
+        let surface = clock.layer.wl_surface();
+        surface.damage_buffer(0, 0, width.cast_signed(), height.cast_signed());
+        if let Err(why) = buffer.attach_to(surface) {
+            tracing::error!(?why, "clock buffer attachment failed");
+        }
+        clock
+            .viewport
+            .set_destination(frame.size.0.cast_signed(), frame.size.1.cast_signed());
+        surface.commit();
+    }
+
     fn mode_changed(&mut self, mode: cosmic_bg_config::Mode) {
         if mode == self.mode {
             self.reload();
@@ -605,6 +822,16 @@ impl CompositorHandler for CosmicBg {
         new_factor: i32,
     ) {
         if self.fractional_scale_manager.is_none() {
+            if let Some(index) = self
+                .clocks
+                .iter()
+                .position(|clock| clock.layer.wl_surface() == surface)
+            {
+                self.clocks[index].fractional_scale = new_factor.unsigned_abs() * 120;
+                self.draw_clock(index);
+                return;
+            }
+
             for wallpaper in &mut self.wallpapers {
                 if let Some(layer) = wallpaper
                     .layers
@@ -732,6 +959,8 @@ impl OutputHandler for CosmicBg {
                 tracing::error!("{err}");
             }
         }
+
+        self.update_clocks();
     }
 
     fn update_output(
@@ -757,7 +986,17 @@ impl OutputHandler for CosmicBg {
                     break;
                 }
             }
+
+            if let Some(clock) = self
+                .clocks
+                .iter_mut()
+                .find(|clock| clock.wl_output == output)
+            {
+                clock.fractional_scale = output_info.scale_factor.unsigned_abs() * 120;
+            }
         }
+
+        self.update_clocks();
     }
 
     fn output_destroyed(
@@ -767,6 +1006,7 @@ impl OutputHandler for CosmicBg {
         output: wl_output::WlOutput,
     ) {
         self.active_outputs.retain(|o| o != &output);
+        self.clocks.retain(|clock| clock.wl_output != output);
         let Some(output_info) = self.output_state.info(&output) else {
             return;
         };
@@ -812,6 +1052,15 @@ impl LayerShellHandler for CosmicBg {
         _qh: &QueueHandle<Self>,
         dropped_layer: &LayerSurface,
     ) {
+        if let Some(index) = self
+            .clocks
+            .iter()
+            .position(|clock| &clock.layer == dropped_layer)
+        {
+            self.clocks.remove(index);
+            return;
+        }
+
         let dropped = dropped_layer.wl_surface();
         let output = self
             .wallpapers
@@ -837,6 +1086,16 @@ impl LayerShellHandler for CosmicBg {
     ) {
         let span = tracing::debug_span!("<CosmicBg as LayerShellHandler>::configure");
         let _handle = span.enter();
+
+        if let Some(index) = self.clocks.iter().position(|clock| &clock.layer == layer) {
+            let clock = &mut self.clocks[index];
+            clock.size = match configure.new_size {
+                (0, _) | (_, 0) => clock.requested,
+                size => Some(size),
+            };
+            self.draw_clock(index);
+            return;
+        }
 
         for wallpaper in &mut self.wallpapers {
             let (w, h) = configure.new_size;
@@ -908,6 +1167,16 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, Weak<wl_surface::WlSu
         match event {
             wp_fractional_scale_v1::Event::PreferredScale { scale } => {
                 if let Ok(surface) = surface.upgrade() {
+                    if let Some(index) = state
+                        .clocks
+                        .iter()
+                        .position(|clock| clock.layer.wl_surface() == &surface)
+                    {
+                        state.clocks[index].fractional_scale = scale;
+                        state.draw_clock(index);
+                        return;
+                    }
+
                     for wallpaper in &mut state.wallpapers {
                         if let Some(layer) = wallpaper
                             .layers
