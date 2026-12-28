@@ -321,7 +321,7 @@ impl Wallpaper {
         let rotation_freq = self.entry.rotation_frequency;
         let cosmic_bg_clone = self.entry.output.clone();
         // set timer for rotation if appropriate
-        if rotation_freq > 0 && image_queue.len() > 1 {
+        if rotation_freq > 0 && self.image_queue.len() > 1 {
             self.timer_token = self
                 .loop_handle
                 .insert_source(
