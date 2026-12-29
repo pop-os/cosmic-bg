@@ -4,6 +4,7 @@ use notify::event::{ModifyKind, RenameMode};
 use sctk::reexports::calloop::{LoopHandle, channel};
 
 use crate::CosmicBg;
+use crate::wallpaper::is_image;
 
 pub fn img_source(handle: &LoopHandle<CosmicBg>) -> channel::SyncSender<(String, notify::Event)> {
     let (notify_tx, notify_rx) = channel::sync_channel(20);
@@ -20,12 +21,11 @@ pub fn img_source(handle: &LoopHandle<CosmicBg>) -> channel::SyncSender<(String,
                                 .iter_mut()
                                 .filter(|w| w.entry.output == source)
                             {
-                                for p in &event.paths {
+                                for p in event.paths.iter().filter(|p| is_image(p)) {
                                     if !w.image_queue.contains(p) {
                                         w.image_queue.push_front(p.into());
                                     }
                                 }
-                                w.image_queue.retain(|p| !event.paths.contains(p));
                                 // TODO maybe resort or shuffle at some point?
                             }
                         }
