@@ -18,8 +18,13 @@ use rand::seq::SliceRandom;
 use sctk::reexports::calloop::timer::{TimeoutAction, Timer};
 use sctk::reexports::calloop::{self, RegistrationToken};
 use sctk::reexports::client::QueueHandle;
+use sctk::shm::slot::SlotPool;
 use tracing::error;
 use walkdir::WalkDir;
+
+/// Most wallpaper frames a layer's shm pool may hold before it is replaced (see `draw`).
+/// Normal use needs at most 4: one shown, one being drawn, plus doubling slack.
+const MAX_POOL_FRAMES: usize = 4;
 
 // TODO filter images by whether they seem to match dark / light mode
 // Alternatively only load from light / dark subdirectories given a directory source when this is active
@@ -174,6 +179,26 @@ impl Wallpaper {
                         }
                     }
                 };
+            }
+
+            // A wl_buffer's slot is only reused once the compositor releases it. If it stops
+            // releasing them (seen after display wakes), every redraw takes a new slot and the
+            // pool doubles until its size overflows i32, which the compositor rejects as a
+            // protocol error ("invalid wl_shm_pool size"). Start a fresh pool instead.
+            let frame_len = width as usize * height as usize * 4;
+            if pool.len() > frame_len * MAX_POOL_FRAMES {
+                tracing::warn!(
+                    pool_len = pool.len(),
+                    frame_len,
+                    "shm pool outgrew {MAX_POOL_FRAMES} frames; replacing it"
+                );
+                match SlotPool::new(frame_len, &layer.shm) {
+                    Ok(new_pool) => *pool = new_pool,
+                    Err(why) => {
+                        tracing::error!(?why, "failed to replace shm pool");
+                        continue;
+                    }
+                }
             }
 
             let image = cur_resized_img.as_ref().unwrap();
